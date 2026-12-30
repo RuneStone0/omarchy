@@ -1,20 +1,10 @@
 #!/bin/bash
 
-# omarchy:summary=Returns true when this machine can do face authentication
+# omarchy:summary=Look for a face authentication backend or a possible infrared camera
 # omarchy:hidden=true
 
-# Three signals, cheapest first, because "can this machine unlock with a face"
-# is a property of the hardware *or* of what is already installed:
-#
-# 1. A face stack that is installed and has its PAM module is usable as it
-#    stands. howdy on a visible-light webcam matches more loosely than an
-#    infrared one, but a user who installed it chose that, and the row has to
-#    reach them or the setting cannot be turned off from the menu.
-# 2. A V4L2 node that only offers 8-bit greyscale is a Windows Hello style
-#    infrared camera, which is the hardware this is worth doing on. The node's
-#    name cannot be trusted for it: a laptop's IR and colour cameras are
-#    interfaces of one UVC device and often share its name.
-# 3. Failing v4l2-ctl, a node that names itself IR or infrared.
+# An installed stack still needs to be reachable from the menu. Camera
+# discovery is a setup hint. A name or pixel format cannot prove depth or IR.
 video4linux_path="${OMARCHY_VIDEO4LINUX_PATH:-/sys/class/video4linux}"
 
 # The stack alone is not enough: a package whose PAM module is missing cannot
@@ -50,31 +40,59 @@ if [[ "${1:-}" != "--camera-only" ]] && { omarchy-cmd-present howdy || omarchy-c
   exit 0
 fi
 
-for name_file in "$video4linux_path"/*/name; do
-  [[ -r $name_file ]] || continue
-  name=$(<"$name_file")
-  name=${name,,}
-  # The word has to stand alone: "virtual" (v4l2loopback, used by screen sharing
-  # and OBS) contains "ir" and would otherwise pass on a machine with no camera.
-  [[ $name =~ (^|[^a-z])infrared([^a-z]|$) ]] && exit 0
-  [[ $name =~ (^|[^a-z])ir([^a-z]|$) ]] && exit 0
-done
+dev_path="${OMARCHY_DEV_PATH:-/dev}"
+udev_data_path="${OMARCHY_UDEV_DATA_PATH:-/run/udev/data}"
 
-# Formats, not names, once v4l-utils is there to ask. A fixture path means the
-# caller is answering for the hardware, so the real devices are left alone.
-if [[ -z ${OMARCHY_VIDEO4LINUX_PATH:-} ]] && omarchy-cmd-present v4l2-ctl; then
-  for device in /dev/video*; do
-    [[ -c $device ]] || continue
-    formats=$(v4l2-ctl -d "$device" --list-formats 2>/dev/null)
-    [[ -n $formats ]] || formats=$(v4l2-ctl -d "$device" --list-formats-ext 2>/dev/null)
-    [[ -n $formats ]] || continue
-    # A node with any colour format is a colour camera; greyscale only is the
-    # infrared one. This is how a Windows Hello camera presents itself when the
-    # UVC device gives both of its interfaces the same name.
-    if grep -q "'GREY'" <<<"$formats" && ! grep -Eq "'(YUYV|MJPG|NV12|H264|RGB|BGR|UYVY)'" <<<"$formats"; then
-      exit 0
-    fi
-  done
-fi
+# Check Device Caps, not the capabilities shared by the whole USB device.
+# A hybrid camera can give its colour and infrared interfaces the same name.
+greyscale_capture() {
+  local info
+  info=$(LC_ALL=C v4l2-ctl -d "$1" --info --list-formats 2>/dev/null) || return 1
+  awk '
+    /^[[:space:]]*Device Caps[[:space:]]*:/ { inspect = 1; next }
+    inspect && /^[[:space:]]*Video Capture/ { capture = 1 }
+    inspect && /^[[:space:]]*(Video Memory-to-Memory|I\/O MC)/ { pipeline = 1 }
+    /^[[:space:]]*\[[0-9]+\]:/ {
+      if ($2 == "\047GREY\047") grey = 1
+      else other = 1
+    }
+    END { exit !(capture && !pipeline && grey && !other) }
+  ' <<<"$info"
+}
+
+for node in "$video4linux_path"/video[0-9]*; do
+  [[ -e $node/device && -r $node/name && -r $node/dev ]] || continue
+  device="$dev_path/${node##*/}"
+  [[ -r $device && -w $device ]] || continue
+
+  # As in omarchy-hw-webcam, use udev's per-node record first. The menu
+  # should never open a codec or a metadata node to ask for its formats.
+  data="$udev_data_path/c$(<"$node/dev")"
+  capabilities=""
+  if [[ -r $data ]]; then
+    while IFS= read -r line; do
+      [[ $line == E:ID_V4L_CAPABILITIES=* ]] || continue
+      capabilities=${line#*=}
+      break
+    done <"$data"
+  fi
+  if [[ -n $capabilities ]]; then
+    [[ $capabilities == *:capture:* && $capabilities != *:video_m2m:* ]] || continue
+  fi
+
+  # The Mac ISP exposes NV12 and optionally P010. A raw CAMSS stage
+  # needs a configured pipeline. Skip just that node, keeping USB cameras.
+  case $(readlink "$node/device/driver") in
+    */apple-isp | */qcom-camss) continue ;;
+  esac
+  name=$(<"$node/name")
+  [[ -n $capabilities && ${name,,} =~ (^|[^a-z])(infrared|ir)([^a-z]|$) ]] && exit 0
+
+  # An alternate sysfs tree alone must never cause a live device probe.
+  [[ -n ${OMARCHY_VIDEO4LINUX_PATH:-} && -z ${OMARCHY_DEV_PATH:-} ]] && continue
+  if omarchy-cmd-present v4l2-ctl && greyscale_capture "$device"; then
+    exit 0
+  fi
+done
 
 exit 1

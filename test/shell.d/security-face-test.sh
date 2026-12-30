@@ -14,9 +14,13 @@ trap 'rm -rf "$test_tmp"' EXIT
 # nothing keeps the answer to the camera alone on a machine that has a face
 # stack installed.
 export OMARCHY_FACE_PAM_MODULE="$test_tmp/no-such-module"
+export OMARCHY_DEV_PATH="$test_tmp/devices" OMARCHY_UDEV_DATA_PATH="$test_tmp/data"
+mkdir -p "$OMARCHY_DEV_PATH" "$OMARCHY_UDEV_DATA_PATH" "$test_tmp/video0/device"
+touch "$OMARCHY_DEV_PATH/video0"
+echo 81:0 >"$test_tmp/video0/dev"
+echo 'E:ID_V4L_CAPABILITIES=:capture:' >"$OMARCHY_UDEV_DATA_PATH/c81:0"
 gate_face() {
   local name="$1"
-  mkdir -p "$test_tmp/video0"
   printf '%s\n' "$name" >"$test_tmp/video0/name"
   OMARCHY_VIDEO4LINUX_PATH="$test_tmp" omarchy-hw-face
 }
@@ -30,6 +34,43 @@ for name in "HD Pro Webcam C920" "Integrated_Webcam_FHD: Integrat" "virtual" "vi
   fi
 done
 pass "the face gate accepts infrared cameras and nothing else"
+
+# Media devices can expose video processors, metadata and two camera
+# interfaces with the same name. Only the capture interface is useful.
+(
+  export OMARCHY_VIDEO4LINUX_PATH="$test_tmp/sys" OMARCHY_UDEV_DATA_PATH="$test_tmp/udev" OMARCHY_DEV_PATH="$test_tmp/dev"
+  export PATH="$test_tmp/tools:$PATH" LOG="$test_tmp/probed"
+  mkdir -p "$test_tmp/tools" "$OMARCHY_UDEV_DATA_PATH" "$OMARCHY_DEV_PATH"
+  node="$OMARCHY_VIDEO4LINUX_PATH/video2"
+  mkdir -p "$node/device"
+  echo 81:2 >"$node/dev"
+  echo 'Integrated IR Camera' >"$node/name"
+  touch "$OMARCHY_DEV_PATH/video2"
+  echo 'E:ID_V4L_CAPABILITIES=:video_m2m:mplane:' >"$OMARCHY_UDEV_DATA_PATH/c81:2"
+  cat >"$test_tmp/tools/v4l2-ctl" <<'STUB'
+#!/bin/bash
+echo "$*" >>"$LOG"
+cat "$OMARCHY_DEV_PATH/video2"
+STUB
+  chmod +x "$test_tmp/tools/v4l2-ctl"
+  if omarchy-hw-face --camera-only; then fail "a video processor is not an IR camera"; fi
+  [[ ! -e $LOG ]] || fail "skip known video processors without opening them"
+  echo 'Apple camera' >"$node/name"
+  echo 'E:ID_V4L_CAPABILITIES=:capture:ext_pix_format:streaming:' >"$OMARCHY_UDEV_DATA_PATH/c81:2"
+  ln -s /bus/platform/drivers/apple-isp "$node/device/driver"
+  if omarchy-hw-face --camera-only; then fail "the Mac ISP is a colour camera"; fi
+  [[ ! -e $LOG ]] || fail "opening the menu must not start the Mac ISP"
+  rm "$node/device/driver"
+  echo 'Integrated Camera' >"$node/name"
+  rm "$OMARCHY_UDEV_DATA_PATH/c81:2"
+  printf '%s\n' 'Capabilities : 0x84200001' '  Video Capture' 'Device Caps : 0x04a00000' '  Metadata Capture' "[0]: 'GREY'" >"$OMARCHY_DEV_PATH/video2"
+  if omarchy-hw-face --camera-only; then fail "the sibling camera cannot qualify the metadata node"; fi
+  printf '%s\n' 'Device Caps : 0x04200001' '  Video Capture' "[0]: 'GREY'" >"$OMARCHY_DEV_PATH/video2"
+  omarchy-hw-face --camera-only || fail "a greyscale capture node can share the colour camera's name"
+  echo "[1]: 'YVYU'" >>"$OMARCHY_DEV_PATH/video2"
+  if omarchy-hw-face --camera-only; then fail "a colour format alongside GREY rules out a greyscale-only interface"; fi
+)
+pass "the face gate distinguishes capture devices from video processors and metadata"
 
 # A machine where the face stack is installed and its module is present is a
 # machine that can authenticate, whatever its camera is called: the row has to
@@ -77,7 +118,8 @@ pass "print-pam writes a native module directly"
 # pointing at a file that is not there breaks the lock screen for every login.
 # Run enroll itself rather than print-pam: print-pam never touches the PAM file,
 # so it cannot catch a broken guard inside enroll.
-mkdir -p "$test_tmp/camera/video0" "$test_tmp/bin"
+mkdir -p "$test_tmp/camera/video0/device" "$test_tmp/bin"
+echo 81:0 >"$test_tmp/camera/video0/dev"
 printf 'Infrared Camera\n' >"$test_tmp/camera/video0/name"
 printf '#!/bin/bash\nprintf "%%s\\n" "$*" >>"%s"\n' "$test_tmp/howdy.log" >"$test_tmp/bin/howdy"
 chmod +x "$test_tmp/bin/howdy"
